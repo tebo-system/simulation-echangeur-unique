@@ -31,17 +31,21 @@ from simulation import (
     air_boundary_field,
     air_side_ht_from_geometry,
     capacity_from_volume_m3h,
+    cell_enthalpy,
     cell_endpoint_temperatures,
     describe_outputs,
     e1_refrigerant_boundary_field,
     fin_wall_temperatures_along_path,
+    l4c4_target_cell,
     list_fluids,
     mix_T_F3_in,
     refrigerant_row_endpoints,
     refrigerant_th_along_path,
+    saturated_liquid_residual,
     solve,
     temperatures_along_path,
     temperatures_within_cells_along_path,
+    tune_pressure_for_saturated_liquid,
 )
 
 
@@ -65,12 +69,25 @@ def build_config_from_sidebar() -> SimulationConfig:
         step=0.001,
         format="%.4f",
     )
+    if "pending_pressure_bar" in st.session_state:
+        st.session_state.pressure_bar = float(st.session_state.pop("pending_pressure_bar"))
+    if "pressure_bar" not in st.session_state:
+        st.session_state.pressure_bar = 16.0
     pressure_bar = st.sidebar.number_input(
         "Pression circuit [bar]",
-        value=16.0,
         min_value=0.01,
         step=0.1,
         format="%.2f",
+        key="pressure_bar",
+        help=(
+            "Pression uniforme du circuit. Utiliser "
+            "« Auto-régler P (liquide L4C4) » pour imposer "
+            "h = h_f (liquide saturé) en L4 / C4."
+        ),
+    )
+    st.sidebar.caption(
+        "Cible auto-P : **L4C4** = ligne 4, colonne 4 "
+        "(E1 locale row=3, col=3)."
     )
 
     st.sidebar.subheader("Air")
@@ -636,14 +653,40 @@ def main() -> None:
 
     config = build_config_from_sidebar()
     run_clicked = st.sidebar.button("Lancer le calcul", type="primary", use_container_width=True)
+    auto_p_clicked = st.sidebar.button(
+        "Auto-régler P (liquide L4C4)",
+        use_container_width=True,
+        help=(
+            "Brent sur f(P)=h−h_f à L4C4 : "
+            "trouve P pour liquide saturé (x≈0)."
+        ),
+    )
 
     if "result" not in st.session_state:
         st.session_state.result = None
     if "last_error" not in st.session_state:
         st.session_state.last_error = None
+    if "tune_info" not in st.session_state:
+        st.session_state.tune_info = None
+
+    if auto_p_clicked:
+        st.session_state.last_error = None
+        with st.spinner("Recherche de P (encadrement + Brent)…"):
+            try:
+                tune = tune_pressure_for_saturated_liquid(config)
+                st.session_state.pending_pressure_bar = float(tune.pressure_bar)
+                st.session_state.result = tune.result
+                st.session_state.tune_info = tune.message
+                st.session_state.tune_converged = bool(tune.converged)
+                st.rerun()
+            except Exception as exc:  # noqa: BLE001
+                st.session_state.result = None
+                st.session_state.tune_info = None
+                st.session_state.last_error = str(exc)
 
     if run_clicked:
         st.session_state.last_error = None
+        st.session_state.tune_info = None
         with st.spinner("Calcul en cours…"):
             try:
                 st.session_state.result = run_solve(config)
@@ -656,11 +699,34 @@ def main() -> None:
 
     result: Optional[SimulationResult] = st.session_state.result
     if result is None:
-        st.info("Réglez les paramètres dans la barre latérale, puis cliquez sur **Lancer le calcul**.")
+        st.info(
+            "Réglez les paramètres dans la barre latérale, puis "
+            "**Lancer le calcul** ou **Auto-régler P (liquide L4C4)**."
+        )
         return
+
+    if st.session_state.tune_info:
+        if st.session_state.get("tune_converged", True):
+            st.success(st.session_state.tune_info)
+        else:
+            st.warning(st.session_state.tune_info)
 
     st.subheader("Résultats")
     render_metrics(result)
+    try:
+        cell = l4c4_target_cell(result.geom)
+        h_cell = cell_enthalpy(result, cell)
+        resid = saturated_liquid_residual(result, cell)
+        x_cell = float(result.fluid.quality_from_enthalpy(h_cell))
+        sat = result.fluid.saturation_enthalpies()
+        hf = sat[0] / 1000.0 if sat else float("nan")
+        st.caption(
+            f"L4C4 {cell} : h={h_cell/1000.0:.2f} kJ/kg, h_f={hf:.2f} kJ/kg, "
+            f"h−h_f={resid:.1f} J/kg, x={x_cell:.4f} "
+            f"(≤0 = liquide / saturé liquide)"
+        )
+    except Exception as exc:  # noqa: BLE001
+        st.caption(f"L4C4 : indisponible ({exc})")
     with st.expander("Détails fluide / bilans", expanded=False):
         st.code(describe_outputs(result))
 
@@ -757,6 +823,11 @@ if __name__ == "__main__":
         assert abs(res0.config.air.V_F2_m3h - 200.0) < 1e-9
         assert abs(res0.outputs.T_F3_in - res0.config.air.T_F2_in) < 1e-6
         assert abs(mix_T_F3_in(res0.config.air) - res0.config.air.T_F2_in) < 1e-9
+
+        cell_l4c4 = l4c4_target_cell(res.geom)
+        assert cell_l4c4 == (E1, 3, 3)
+        assert np.isfinite(cell_enthalpy(res, cell_l4c4))
+        assert np.isfinite(saturated_liquid_residual(res, cell_l4c4))
 
         print("SMOKE_OK", describe_outputs(res).splitlines()[0])
         print(

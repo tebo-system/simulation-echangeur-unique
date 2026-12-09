@@ -56,6 +56,22 @@ Smoke-test :
 make smoke
 ```
 
+## Auto-réglage pression (liquide en L4C4)
+
+Inversion de `P` pour liquide saturé (`h = h_f`, `x ≈ 0`) en **L4C4**
+(ligne 4 / colonne 4 → E1 locale `(col=3, row=3)`).
+
+Résidu `f(P) = h_cell(P) − h_f(P)` → bracket + **Brent**.
+
+```python
+from simulation import SimulationConfig, tune_pressure_for_saturated_liquid
+
+tune = tune_pressure_for_saturated_liquid(SimulationConfig())
+print(tune.pressure_bar, tune.quality, tune.message)
+```
+
+Streamlit (sidebar, port **8503**) : bouton **Auto-régler P (liquide L4C4)**.
+
 ## Installation
 
 ```bash
