@@ -39,6 +39,7 @@ from simulation import (
     l4c4_target_cell,
     list_fluids,
     mix_T_F3_in,
+    previous_serpentine_cell,
     refrigerant_row_endpoints,
     refrigerant_th_along_path,
     saturated_liquid_residual,
@@ -81,12 +82,12 @@ def build_config_from_sidebar() -> SimulationConfig:
         key="pressure_bar",
         help=(
             "Pression uniforme du circuit. Utiliser "
-            "« Auto-régler P (liquide L4C4) » pour imposer "
-            "h = h_f (liquide saturé) en L4 / C4."
+            "« Auto-régler P (liquide L4C4) » pour placer le front "
+            "liquide juste en L4C4 (h≤h_f) avec l'amont encore diphasique."
         ),
     )
     st.sidebar.caption(
-        "Cible auto-P : **L4C4** = ligne 4, colonne 4 "
+        "Cible auto-P : **L4C4** liquide + cellule amont serpentin **non** liquide "
         "(E1 locale row=3, col=3)."
     )
 
@@ -657,8 +658,8 @@ def main() -> None:
         "Auto-régler P (liquide L4C4)",
         use_container_width=True,
         help=(
-            "Brent sur f(P)=h−h_f à L4C4 : "
-            "trouve P pour liquide saturé (x≈0)."
+            "Brent sur f(P)=h−h_f à L4C4 : front liquide juste en L4C4 "
+            "(h≤h_f) et amont serpentin encore diphasique/vapeur (h>h_f)."
         ),
     )
 
@@ -677,7 +678,9 @@ def main() -> None:
                 st.session_state.pending_pressure_bar = float(tune.pressure_bar)
                 st.session_state.result = tune.result
                 st.session_state.tune_info = tune.message
-                st.session_state.tune_converged = bool(tune.converged)
+                st.session_state.tune_converged = bool(
+                    tune.converged and tune.front_ok
+                )
                 st.rerun()
             except Exception as exc:  # noqa: BLE001
                 st.session_state.result = None
@@ -715,15 +718,21 @@ def main() -> None:
     render_metrics(result)
     try:
         cell = l4c4_target_cell(result.geom)
+        prev = previous_serpentine_cell(result.geom, cell)
         h_cell = cell_enthalpy(result, cell)
+        h_prev = cell_enthalpy(result, prev)
         resid = saturated_liquid_residual(result, cell)
+        resid_prev = saturated_liquid_residual(result, prev)
         x_cell = float(result.fluid.quality_from_enthalpy(h_cell))
+        x_prev = float(result.fluid.quality_from_enthalpy(h_prev))
         sat = result.fluid.saturation_enthalpies()
         hf = sat[0] / 1000.0 if sat else float("nan")
+        front = "OK" if (resid <= 0.0 and resid_prev > 0.0) else "hors cible"
         st.caption(
             f"L4C4 {cell} : h={h_cell/1000.0:.2f} kJ/kg, h_f={hf:.2f} kJ/kg, "
             f"h−h_f={resid:.1f} J/kg, x={x_cell:.4f} "
-            f"(≤0 = liquide / saturé liquide)"
+            f"(≤0 = liquide) · amont {prev} : h−h_f={resid_prev:.1f} J/kg, "
+            f"x={x_prev:.4f} (>0 = encore diphasique/vapeur) · front {front}"
         )
     except Exception as exc:  # noqa: BLE001
         st.caption(f"L4C4 : indisponible ({exc})")
@@ -828,6 +837,20 @@ if __name__ == "__main__":
         assert cell_l4c4 == (E1, 3, 3)
         assert np.isfinite(cell_enthalpy(res, cell_l4c4))
         assert np.isfinite(saturated_liquid_residual(res, cell_l4c4))
+        from simulation import previous_serpentine_cell, liquid_front_ok
+
+        prev_l4c4 = previous_serpentine_cell(res.geom, cell_l4c4)
+        assert prev_l4c4 == (E1, 4, 3)
+        tune_p = tune_pressure_for_saturated_liquid(cfg)
+        assert tune_p.converged and tune_p.front_ok
+        assert liquid_front_ok(tune_p.result, tune_p.cell, tune_p.prev_cell)
+        assert tune_p.residual_Jkg <= 0.0 and tune_p.prev_residual_Jkg > 0.0
+        print(
+            "SMOKE_AUTOP_OK",
+            f"P={tune_p.pressure_bar:.3f}",
+            f"f={tune_p.residual_Jkg:.1f}",
+            f"f_prev={tune_p.prev_residual_Jkg:.1f}",
+        )
 
         print("SMOKE_OK", describe_outputs(res).splitlines()[0])
         print(
